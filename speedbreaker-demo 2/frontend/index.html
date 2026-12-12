@@ -30,7 +30,6 @@
   .scenarios small { display:block; color:var(--mut); font-size:11px; margin-top:3px; }
   input, select { background:#0d1117; color:var(--txt); border:1px solid var(--line); border-radius:6px; padding:8px; width:100%; }
   label { font-size:12px; color:var(--mut); display:block; margin:10px 0 4px; }
-  .row { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
   .step { display:flex; gap:10px; padding:8px 10px; border:1px solid var(--line); border-radius:6px; margin-bottom:6px; font-size:13px; }
   .step .dot { width:10px; height:10px; border-radius:50%; margin-top:4px; flex:none; }
   .dot.PASS { background:var(--pass); } .dot.HOLD { background:var(--hold); } .dot.REJECT { background:var(--rej); }
@@ -46,19 +45,22 @@
   .mut { color:var(--mut); font-size:12px; }
   .queue-item { border:1px solid var(--hold); border-radius:8px; padding:10px; margin-bottom:8px; }
   .flex { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  #loading { padding:40px; text-align:center; color:var(--mut); }
 </style>
 </head>
 <body>
+<div id="loading">⏳ Loading SpeedBreaker (ethers.js + crypto)…</div>
+<div id="app" style="display:none">
 <header>
   <h1>🛡️ SpeedBreaker</h1>
   <span id="pauseBadge" class="badge ok">● NOT PAUSED</span>
-  <span id="chainBadge" class="badge ok">chain 31337</span>
+  <span class="badge ok">chain 31337 · browser demo</span>
   <div class="flex" style="margin-left:auto">
     <button onclick="timeTravel(3600)">⏩ +1h</button>
     <button onclick="timeTravel(90000)">⏩ +25h</button>
     <button onclick="resetDemo()">↺ Reset demo</button>
   </div>
-  <div class="sub">Pre-payment security checkpoint · HMAC integrity → replay check → risk (NetworkX) → supervisor → EIP-712 contract gate → simulated payout. Synthetic data only — no real funds.</div>
+  <div class="sub">Pre-payment security checkpoint · HMAC integrity → replay check → risk (graph) → supervisor → EIP-712 contract gate → simulated payout. Browser-only simulation — synthetic data only, no real funds. Demo keys/HMAC are public; never use for real approvals.</div>
 </header>
 
 <main>
@@ -111,125 +113,361 @@
   </section>
 
   <section class="card">
-    <h2>⛓️ Contract state (simulator mirrors SpeedBreakerGateway.sol)</h2>
-    <div id="chainState"><span class="mut">Loading…</span></div>
+    <h2>⛓️ Contract state (mirrors SpeedBreakerGateway.sol)</h2>
+    <div id="chainState"></div>
     <div class="flex" style="margin-top:12px">
-      <button class="danger" onclick="admin('pause')">⏸ Pause (emergency)</button>
-      <button onclick="admin('unpause')">▶ Unpause</button>
+      <button class="danger" onclick="setPaused(true)">⏸ Pause (emergency)</button>
+      <button onclick="setPaused(false)">▶ Unpause</button>
       <input id="newBen" placeholder="New beneficiary ID" style="width:170px">
       <button onclick="addBen()">+ Allowlist</button>
     </div>
   </section>
 
   <section class="card">
-    <h2>📋 Audit log (off-chain SQLite) + chain events</h2>
-    <div id="audit"><span class="mut">Loading…</span></div>
+    <h2>📋 Audit log + chain events</h2>
+    <div id="audit"></div>
   </section>
 </main>
+</div>
 
+<script src="https://cdn.jsdelivr.net/npm/ethers@6.13.0/dist/ethers.umd.min.js" onerror="document.getElementById('loading').textContent='Could not load ethers.js from the CDN. Check your internet connection, then refresh.'"></script>
 <script>
-const $ = id => document.getElementById(id);
-const inr = n => "INR " + Number(n).toLocaleString("en-IN");
+/* ============================================================
+   SpeedBreaker browser demo — faithful port of backend/*.py
+   Same rules, same order, same outcomes. No server needed.
+   ============================================================ */
+const CFG = {
+  threshold: 100000, perTxCap: 500000, dailyCap: 1000000,
+  cooldown: 86400, expiry: 900, attTtl: 300,
+  chainId: 31337, contract: "0x5FbDB2315678afecb367f032d93F642f64180aa3",
+  hmacSecret: "demo-hmac-secret-change-me", policy: "risk-policy-v1",
+};
+const DOMAIN = { name: "SpeedBreakerGateway", version: "1", chainId: CFG.chainId, verifyingContract: CFG.contract };
+const APPROVAL_TYPES = { PayoutApproval: [
+  {name:"transactionId",type:"string"},{name:"amount",type:"uint256"},{name:"beneficiaryHash",type:"bytes32"},
+  {name:"purposeHash",type:"bytes32"},{name:"nonce",type:"uint256"},{name:"validUntil",type:"uint256"}] };
+const RISK_TYPES = { RiskAttestation: [
+  {name:"transactionId",type:"string"},{name:"riskScore",type:"uint256"},{name:"decision",type:"uint8"},
+  {name:"timestamp",type:"uint256"},{name:"validUntil",type:"uint256"},{name:"policyVersion",type:"string"}] };
+const DEC = { PASS: 0, HOLD: 1, FAIL: 2 };
 
-async function api(path, opts={}) {
-  const r = await fetch(path, {headers:{"Content-Type":"application/json"}, ...opts});
-  return r.json();
+// Demo wallets derived from public seeds (same as backend/config.py)
+const demoKey = s => ethers.keccak256(ethers.toUtf8Bytes(s));
+const W = {
+  A: new ethers.Wallet(demoKey("speedbreaker-demo-approver-a")),
+  B: new ethers.Wallet(demoKey("speedbreaker-demo-approver-b")),
+  sup: new ethers.Wallet(demoKey("speedbreaker-demo-supervisor")),
+  pauser: new ethers.Wallet(demoKey("speedbreaker-demo-pauser")),
+  risk: new ethers.Wallet(demoKey("speedbreaker-demo-risk-signer")),
+};
+const benHash = id => ethers.keccak256(ethers.toUtf8Bytes(id));
+const purHash = p => ethers.keccak256(ethers.toUtf8Bytes(p));
+
+// ---- HMAC-SHA256 (WebCrypto), canonical JSON ----
+function canonical(o) {
+  if (o === null || typeof o !== "object") return JSON.stringify(o);
+  if (Array.isArray(o)) return "[" + o.map(canonical).join(",") + "]";
+  return "{" + Object.keys(o).sort().map(k => JSON.stringify(k) + ":" + canonical(o[k])).join(",") + "}";
 }
-const post = (path, body) => api(path, {method:"POST", body: JSON.stringify(body||{})});
+async function hmacSign(payload) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", enc.encode(CFG.hmacSecret),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(canonical(payload)));
+  return [...new Uint8Array(sig)].map(b => b.toString(16).padStart(2, "0")).join("");
+}
 
+// ---- Risk engine (behavioral + graph BFS) ----
+const EDGES = [["BEN-DEMO-27","BEN-DEMO-31"],["BEN-DEMO-27","BEN-DEMO-42"],
+  ["BEN-DEMO-88","KNOWN-FRAUD-01"],["BEN-DEMO-88","BEN-DEMO-90"],
+  ["BEN-DEMO-90","KNOWN-FRAUD-02"],["BEN-DEMO-NEW","BEN-DEMO-31"]];
+const ADJ = {};
+EDGES.forEach(([a,b]) => { (ADJ[a] ??= []).push(b); (ADJ[b] ??= []).push(a); });
+function hopsTo(from, to) {
+  const seen = { [from]: 0 }, q = [from];
+  while (q.length) { const n = q.shift(); if (n === to) return seen[n];
+    for (const m of (ADJ[n] || [])) if (!(m in seen)) { seen[m] = seen[n] + 1; q.push(m); } }
+  return null;
+}
+function analyzeRisk(amount, benId, isNew) {
+  let score = 0; const reasons = [];
+  if (amount > 200000) { score += 20; reasons.push("Large amount (> INR 2,00,000)"); }
+  else if (amount > 50000) { score += 10; reasons.push("Amount above INR 50,000"); }
+  if (isNew) { score += 25; reasons.push("New beneficiary (first payout)"); }
+  if (amount > 0 && amount % 1000 === 0) { score += 5; reasons.push("Round amount"); }
+  const graph = { connected_to_fraud: false, hops: null, degree: (ADJ[benId] || []).length };
+  for (const fraud of ["KNOWN-FRAUD-01", "KNOWN-FRAUD-02"]) {
+    const h = hopsTo(benId, fraud);
+    if (h !== null) { graph.connected_to_fraud = true; graph.hops = h; score += 40;
+      reasons.push(`Beneficiary graph: ${h} hop(s) from known fraud node ${fraud}`); break; }
+  }
+  const decision = score >= 70 ? "FAIL" : score >= 40 ? "HOLD" : "PASS";
+  return { score, decision, reasons, graph };
+}
+
+// ---- Chain simulator (mirrors SpeedBreakerGateway.sol) ----
+const chain = {
+  paused: false, nonces: new Set(), daily: {}, allow: {}, txs: {}, events: [], offset: 0,
+  now() { return Math.floor(Date.now() / 1000) + this.offset; },
+  day() { return new Date(this.now() * 1000).toISOString().slice(0, 10); },
+  emit(type, txId, details) { this.events.push({ type, txId, ts: this.now(), details }); },
+  addBen(hash, label, addedAt) {
+    this.allow[hash] = { label, added_at: addedAt ?? this.now(), active: true };
+    this.emit("BeneficiaryAdded", null, { label });
+  },
+  cooldownLeft(hash) {
+    const e = this.allow[hash]; if (!e) return -1;
+    return Math.max(0, CFG.cooldown - (this.now() - e.added_at));
+  },
+  setPaused(p, actor) { this.paused = p; this.emit(p ? "Paused" : "Unpaused", null, { actor }); },
+  authorize(txId, amount, hash, nonce, validUntil, approvers, att, attValid) {
+    const set = (s, r) => { (this.txs[txId] ??= {}).status = s; (this.txs[txId]).reason = r;
+      this.emit(s, txId, { reason: r }); return [s, r]; };
+    if (this.paused) return set("Rejected", "Emergency pause active — no new authorizations");
+    if (this.nonces.has(nonce)) return set("Rejected", "Replay: nonce already consumed");
+    if (this.now() > validUntil) return set("Rejected", "Authorization expired (validUntil passed)");
+    const e = this.allow[hash];
+    if (!e || !e.active) return set("Rejected", "Beneficiary not allowlisted");
+    const left = this.cooldownLeft(hash);
+    if (left > 0) return set("Held", `Beneficiary cooldown active (${Math.floor(left/60)} min remaining)`);
+    if (amount > CFG.perTxCap) return set("Rejected", `Exceeds per-transaction cap (INR ${CFG.perTxCap.toLocaleString("en-IN")})`);
+    const day = this.day(), spent = this.daily[day] || 0;
+    if (spent + amount > CFG.dailyCap) return set("Rejected", `Exceeds daily budget (spent INR ${spent.toLocaleString("en-IN")}, cap INR ${CFG.dailyCap.toLocaleString("en-IN")})`);
+    const required = amount >= CFG.threshold ? 2 : 1;
+    if (new Set(approvers.map(a => a.toLowerCase())).size < required)
+      return set("Held", `Requires ${required} distinct approver(s) (have ${new Set(approvers.map(a=>a.toLowerCase())).size})`);
+    if (!attValid) return set("Rejected", "Invalid risk attestation signature");
+    if (att.decision !== "PASS") return set("Held", `Risk attestation decision is ${att.decision}, not PASS`);
+    if (this.now() > att.validUntil) return set("Rejected", "Risk attestation expired");
+    this.nonces.add(nonce); this.daily[day] = spent + amount;
+    return set("Authorized", "All checks passed");
+  },
+  reset() { this.paused = false; this.nonces = new Set(); this.daily = {}; this.allow = {};
+    this.txs = {}; this.events = []; this.offset = 0; seed(); },
+};
+function seed() {
+  const t = chain.now();
+  chain.addBen(benHash("BEN-DEMO-27"), "BEN-DEMO-27 (established vendor)", t - 30 * 86400);
+  chain.addBen(benHash("BEN-DEMO-88"), "BEN-DEMO-88 (graph-flagged)", t - 30 * 86400);
+  chain.addBen(benHash("BEN-DEMO-NEW"), "BEN-DEMO-NEW (just added)", t);
+}
+seed();
+
+// ---- Pipeline ----
+const TXS = {}; let txCounter = 1, nonceCounter = 1; const audit = [];
+function log(txId, step, outcome, reason) { audit.push({ txId, step, outcome, reason }); }
+
+async function runPipeline(req, supervisorApproved = false) {
+  const steps = [];
+  const txId = req.txId || `TX-2026-${String(txCounter++).padStart(4, "0")}`;
+  const nonce = req.nonce ?? nonceCounter++;
+  const validUntil = chain.now() + (req.validUntilOffset ?? CFG.expiry);
+  const bh = benHash(req.beneficiaryId), ph = purHash(req.purpose);
+  const approved = { transactionId: txId, amount: req.approvalAmount ?? req.amount,
+    beneficiaryId: req.approvalBeneficiaryId || req.beneficiaryId, purpose: req.purpose, nonce };
+  const approvalHmac = await hmacSign(approved);
+  const requestFields = { transactionId: txId, amount: req.amount,
+    beneficiaryId: req.beneficiaryId, purpose: req.purpose, nonce };
+  if (req.tamper) requestFields.amount = req.amount * 10;
+  const rec = TXS[txId] ??= {};
+  Object.assign(rec, { txId, amount: requestFields.amount, beneficiaryId: req.beneficiaryId,
+    purpose: req.purpose, beneficiaryHash: bh, nonce, validUntil,
+    approvers: req.approvers, supervisorApproved, status: "Pending" });
+  const step = (name, outcome, reason, details) => { steps.push({ step: name, outcome, reason, details }); log(txId, name, outcome, reason); };
+  const finish = (status, reason) => { rec.status = status; rec.reason = reason; log(txId, "Final outcome", status, reason);
+    return { txId, status, reason, steps, record: rec }; };
+
+  // 2. Integrity
+  const integrityOk = (await hmacSign(requestFields)) === approvalHmac && canonical(requestFields) === canonical(approved);
+  if (!integrityOk) { step("2. Integrity (HMAC-SHA256)", "REJECT", "Approval mismatch: request differs from approved details");
+    return finish("Rejected", "Approval mismatch (HMAC integrity check failed)"); }
+  step("2. Integrity (HMAC-SHA256)", "PASS", "Request matches approved amount/beneficiary/purpose");
+
+  // 3. Replay pre-check
+  if (chain.nonces.has(nonce)) { step("3. Duplicate check", "REJECT", "Nonce already consumed (replay)");
+    return finish("Rejected", "Replay: nonce already consumed"); }
+  step("3. Duplicate check", "PASS", "Nonce not previously consumed");
+
+  // 4. Risk
+  const risk = analyzeRisk(req.amount, req.beneficiaryId, req.beneficiaryId === "BEN-DEMO-NEW");
+  rec.risk = risk;
+  if (risk.decision === "PASS") step("4. Risk analysis", "PASS", `Score ${risk.score}/100 — no flags`, risk);
+  else step("4. Risk analysis", "HOLD", `Score ${risk.score}/100 — ${risk.reasons.join("; ")}`, risk);
+
+  // 5. Supervisor
+  if (["HOLD", "FAIL"].includes(risk.decision) && !supervisorApproved) {
+    step("5. Supervisor review", "HOLD", "Flagged item queued for supervisor review");
+    return finish("Held", "Awaiting supervisor review");
+  }
+
+  // 6a. Approver signatures (EIP-712)
+  const recovered = [], sigDetails = [];
+  for (const wallet of req.approvers) {
+    const msg = { transactionId: txId, amount: requestFields.amount, beneficiaryHash: bh,
+      purposeHash: ph, nonce, validUntil };
+    const sig = await wallet.signTypedData(DOMAIN, APPROVAL_TYPES, msg);
+    const signer = ethers.verifyTypedData(DOMAIN, APPROVAL_TYPES, msg, sig);
+    recovered.push(signer);
+    sigDetails.push({ approver: wallet === W.A ? "Approver A" : "Approver B", address: signer, signature: sig.slice(0, 18) + "..." });
+  }
+  step("6. Approver signatures", "PASS", `${recovered.length} signature(s) verified`, sigDetails);
+  rec.signatures = sigDetails;
+
+  // 6b. Risk attestation
+  const attTs = chain.now(), attVu = attTs + CFG.attTtl;
+  const attDecision = (risk.decision === "PASS" || supervisorApproved) ? "PASS" : "HOLD";
+  const attMsg = { transactionId: txId, riskScore: risk.score, decision: DEC[attDecision],
+    timestamp: attTs, validUntil: attVu, policyVersion: CFG.policy };
+  const attSig = await W.risk.signTypedData(DOMAIN, RISK_TYPES, attMsg);
+  const attSigner = ethers.verifyTypedData(DOMAIN, RISK_TYPES, attMsg, attSig);
+  const attValid = attSigner.toLowerCase() === W.risk.address.toLowerCase();
+  const attestation = { decision: attDecision, validUntil: attVu, score: risk.score };
+  step("6. Risk attestation", attValid ? "PASS" : "REJECT", `Signed by ${attSigner.slice(0,10)}... decision=${attDecision}`, attestation);
+
+  // 6c. Contract gate
+  const [status, reason] = chain.authorize(txId, requestFields.amount, bh, nonce, validUntil, recovered, attestation, attValid);
+  step("6. Contract rules", { Authorized: "PASS", Held: "HOLD", Rejected: "REJECT" }[status], reason);
+  if (status !== "Authorized") return finish(status, reason);
+
+  // 7. Simulated payout (checks live state)
+  if ((chain.txs[txId] || {}).status !== "Authorized") {
+    step("7. Simulated payout", "REJECT", "Gateway blocked: not currently authorized");
+    return finish("Rejected", "Gateway blocked: not currently authorized");
+  }
+  chain.txs[txId].status = "Completed"; chain.emit("PayoutCompleted", txId, { simulated: true });
+  step("7. Simulated payout", "PASS", "Demo payout released (simulated — no real funds moved)");
+  return finish("Completed", "Authorized and simulated payout completed");
+}
+
+// ---- Scenarios ----
+const SCEN = {
+  happy_path: () => { chain.reset(); return runPipeline({ amount: 50000, beneficiaryId: "BEN-DEMO-27", purpose: "Vendor payment (demo)", approvers: [W.A] }); },
+  tamper_mismatch: () => { chain.reset(); return runPipeline({ amount: 500000, beneficiaryId: "BEN-DEMO-88", purpose: "Vendor payment (demo)", approvalAmount: 50000, approvalBeneficiaryId: "BEN-DEMO-27", approvers: [W.A] }); },
+  replay: async () => { chain.reset();
+    const first = await runPipeline({ amount: 50000, beneficiaryId: "BEN-DEMO-27", purpose: "Vendor payment (demo)", approvers: [W.A], nonce: 424242 });
+    const second = await runPipeline({ amount: 50000, beneficiaryId: "BEN-DEMO-27", purpose: "Vendor payment (demo)", approvers: [W.A], nonce: 424242 });
+    return { first, second }; },
+  two_approver: async () => { chain.reset();
+    const afterOneApprover = await runPipeline({ amount: 250000, beneficiaryId: "BEN-DEMO-27", purpose: "Vendor payment (demo)", approvers: [W.A] });
+    const afterTwoApprovers = await runPipeline({ amount: 250000, beneficiaryId: "BEN-DEMO-27", purpose: "Vendor payment (demo)", approvers: [W.A, W.B] });
+    return { afterOneApprover, afterTwoApprovers }; },
+  cooldown: async () => { chain.reset();
+    const duringCooldown = await runPipeline({ amount: 10000, beneficiaryId: "BEN-DEMO-NEW", purpose: "Vendor payment (demo)", approvers: [W.A] });
+    chain.offset += 25 * 3600;
+    const afterCooldown = await runPipeline({ amount: 10000, beneficiaryId: "BEN-DEMO-NEW", purpose: "Vendor payment (demo)", approvers: [W.A] });
+    return { duringCooldown, afterCooldown }; },
+  caps: async () => { chain.reset();
+    const overPerTxCap = await runPipeline({ amount: 600000, beneficiaryId: "BEN-DEMO-27", purpose: "Vendor payment (demo)", approvers: [W.A, W.B] });
+    const first400k = await runPipeline({ amount: 400000, beneficiaryId: "BEN-DEMO-27", purpose: "Vendor payment (demo)", approvers: [W.A, W.B] });
+    const second400k = await runPipeline({ amount: 400000, beneficiaryId: "BEN-DEMO-27", purpose: "Vendor payment (demo)", approvers: [W.A, W.B] });
+    const overDailyBudget = await runPipeline({ amount: 300000, beneficiaryId: "BEN-DEMO-27", purpose: "Vendor payment (demo)", approvers: [W.A, W.B] });
+    return { overPerTxCap, first400k, second400k, overDailyBudget }; },
+  pause: async () => { chain.reset(); chain.setPaused(true, W.pauser.address);
+    const whilePaused = await runPipeline({ amount: 50000, beneficiaryId: "BEN-DEMO-27", purpose: "Vendor payment (demo)", approvers: [W.A] });
+    chain.setPaused(false, W.pauser.address);
+    const afterUnpause = await runPipeline({ amount: 50000, beneficiaryId: "BEN-DEMO-27", purpose: "Vendor payment (demo)", approvers: [W.A] });
+    return { whilePaused, afterUnpause }; },
+  expiry: () => { chain.reset(); return runPipeline({ amount: 50000, beneficiaryId: "BEN-DEMO-27", purpose: "Vendor payment (demo)", approvers: [W.A], validUntilOffset: -60 }); },
+  risk_hold: () => { chain.reset(); return runPipeline({ amount: 75000, beneficiaryId: "BEN-DEMO-88", purpose: "Vendor payment (demo)", approvers: [W.A] }); },
+};
+
+// ---- UI ----
+const $ = id => document.getElementById(id);
+const esc = value => String(value ?? "").replace(/[&<>\"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'\"':"&quot;","'":"&#39;"}[ch]));
+const inr = n => "INR " + Number(n).toLocaleString("en-IN");
 function renderSteps(res) {
   if (!res || !res.steps) { $("result").innerHTML = "<span class='mut'>No steps.</span>"; return; }
-  let html = `<p><b>${res.txId}</b> <span class="pill ${res.status}">${res.status}</span></p>`;
-  html += `<p class="mut">${res.reason}</p>`;
-  for (const s of res.steps) {
-    html += `<div class="step"><span class="dot ${s.outcome}"></span>
-      <div><b>${s.step}</b> — ${s.outcome}<div class="why">${s.reason||""}</div></div></div>`;
-  }
-  if (res.record && res.record.risk) {
-    const r = res.record.risk;
-    html += `<p class="mut">Risk score <b>${r.score}/100</b> (${r.decision}) · graph degree ${r.graph?.degree ?? "—"} · fraud-linked: ${r.graph?.connected_to_fraud ? "YES ("+r.graph.hops+" hop)" : "no"}<br>${(r.reasons||[]).join(" · ")}</p>`;
-  }
-  if (res.record && res.record.signatures) {
-    html += `<p class="mut">EIP-712 signatures:<br>` + res.record.signatures.map(s =>
-      `<span class="mono">${s.approver} ${s.address.slice(0,10)}… ${s.signature}</span>`).join("<br>") + `</p>`;
-  }
+  let html = `<p><b>${esc(res.txId)}</b> <span class="pill ${esc(res.status)}">${esc(res.status)}</span></p><p class="mut">${esc(res.reason)}</p>`;
+  for (const s of res.steps)
+    html += `<div class="step"><span class="dot ${esc(s.outcome)}"></span><div><b>${esc(s.step)}</b> — ${esc(s.outcome)}<div class="why">${esc(s.reason || "")}</div></div></div>`;
+  if (res.record?.risk) { const r = res.record.risk;
+    html += `<p class="mut">Risk score <b>${r.score}/100</b> (${esc(r.decision)}) · graph degree ${r.graph.degree} · fraud-linked: ${r.graph.connected_to_fraud ? "YES (" + r.graph.hops + " hop)" : "no"}<br>${esc((r.reasons || []).join(" · "))}</p>`; }
+  if (res.record?.signatures)
+    html += `<p class="mut">EIP-712 signatures:<br>` + res.record.signatures.map(s => `<span class="mono">${s.approver} ${s.address.slice(0,10)}… ${s.signature}</span>`).join("<br>") + `</p>`;
   $("result").innerHTML = html;
 }
-
-async function refresh() {
-  const st = await api("/api/state");
-  $("pauseBadge").textContent = st.paused ? "⏸ PAUSED" : "● NOT PAUSED";
-  $("pauseBadge").className = "badge " + (st.paused ? "paused" : "ok");
-  let h = `<table><tr><th>Daily spend</th><td>${inr(st.dailySpent)} / ${inr(st.dailyCap)}</td></tr>
-    <tr><th>Per-tx cap</th><td>${inr(st.perTxCap)}</td></tr>
-    <tr><th>2-approver threshold</th><td>${inr(st.twoApproverThreshold)}</td></tr>
-    <tr><th>Consumed nonces</th><td class="mono">${st.consumedNonces.join(", ")||"—"}</td></tr></table>`;
+function refresh() {
+  $("pauseBadge").textContent = chain.paused ? "⏸ PAUSED" : "● NOT PAUSED";
+  $("pauseBadge").className = "badge " + (chain.paused ? "paused" : "ok");
+  let h = `<table><tr><th>Daily spend</th><td>${inr(chain.daily[chain.day()] || 0)} / ${inr(CFG.dailyCap)}</td></tr>
+    <tr><th>Per-tx cap</th><td>${inr(CFG.perTxCap)}</td></tr>
+    <tr><th>2-approver threshold</th><td>${inr(CFG.threshold)}</td></tr>
+    <tr><th>Consumed nonces</th><td class="mono">${[...chain.nonces].join(", ") || "—"}</td></tr></table>`;
   h += `<h3 style="font-size:13px;margin:14px 0 6px">Allowlist</h3><table><tr><th>Beneficiary</th><th>Cooldown left</th></tr>`;
-  for (const b of st.allowlist) {
-    const cd = b.cooldownRemainingSeconds > 0 ? Math.ceil(b.cooldownRemainingSeconds/60)+" min" : "eligible";
-    h += `<tr><td>${b.label}</td><td>${cd}</td></tr>`;
+  for (const [hash, v] of Object.entries(chain.allow)) {
+    const left = chain.cooldownLeft(hash);
+    h += `<tr><td>${esc(v.label)}</td><td>${left > 0 ? Math.ceil(left / 60) + " min" : "eligible"}</td></tr>`;
   }
   h += `</table><h3 style="font-size:13px;margin:14px 0 6px">Chain events</h3><table><tr><th>Event</th><th>Tx</th><th>Detail</th></tr>`;
-  for (const e of st.events.slice(-12).reverse()) {
-    h += `<tr><td>${e.type}</td><td class="mono">${e.txId||"—"}</td><td class="mut">${e.details.reason||""}</td></tr>`;
-  }
-  h += `</table>`;
-  $("chainState").innerHTML = h;
-
-  const audit = await api("/api/audit");
-  let a = `<table><tr><th>#</th><th>Step</th><th>Outcome</th><th>Reason</th></tr>`;
-  for (const r of audit.slice(0,15)) {
-    a += `<tr><td>${r.id}</td><td>${r.step}</td><td><span class="pill ${r.outcome}">${r.outcome}</span></td><td class="mut">${r.reason||""}</td></tr>`;
-  }
-  $("audit").innerHTML = a + `</table>`;
-
-  const reqs = await api("/api/requests");
-  const held = reqs.filter(r => r.status === "Held");
+  for (const e of chain.events.slice(-12).reverse())
+    h += `<tr><td>${esc(e.type)}</td><td class="mono">${esc(e.txId || "—")}</td><td class="mut">${esc(e.details.reason || "")}</td></tr>`;
+  $("chainState").innerHTML = h + "</table>";
+  let a = `<table><tr><th>Tx</th><th>Step</th><th>Outcome</th><th>Reason</th></tr>`;
+  for (const r of audit.slice(-15).reverse())
+    a += `<tr><td class="mono">${r.txId}</td><td>${r.step}</td><td><span class="pill ${r.outcome}">${r.outcome}</span></td><td class="mut">${r.reason || ""}</td></tr>`;
+  $("audit").innerHTML = a + "</table>";
+  const held = Object.values(TXS).filter(r => r.status === "Held");
   $("queue").innerHTML = held.length ? held.map(r =>
-    `<div class="queue-item"><b>${r.txId}</b> · ${inr(r.amount)} → ${r.beneficiaryId}
-     <div class="mut">Risk ${r.risk?.score}/100 — ${(r.risk?.reasons||[]).join("; ")}</div>
+    `<div class="queue-item"><b>${esc(r.txId)}</b> · ${inr(r.amount)} → ${esc(r.beneficiaryId)}
+     <div class="mut">Risk ${r.risk?.score}/100 — ${esc((r.risk?.reasons || []).join("; "))}</div>
      <div class="flex" style="margin-top:8px">
        <button class="primary" onclick="review('${r.txId}','approve')">Approve (supervisor)</button>
        <button class="danger" onclick="review('${r.txId}','decline')">Decline</button>
      </div></div>`).join("") : "<span class='mut'>No held items.</span>";
 }
-
 async function runScenario(name) {
-  const res = await post(`/api/demo/scenarios/${name}`);
-  // multi-part scenarios: show the last sub-result, note the sequence
-  const keys = Object.keys(res);
-  if (res.steps) renderSteps(res);
-  else {
-    const last = res[keys[keys.length-1]];
-    renderSteps(last);
-    $("result").innerHTML = `<p class="mut">Scenario sequence: ${keys.join(" → ")}</p>` + $("result").innerHTML;
+  try {
+    if (!SCEN[name]) throw new Error("Unknown scenario: " + name);
+    const res = await SCEN[name]();
+    if (res.steps) renderSteps(res);
+    else { const keys = Object.keys(res); renderSteps(res[keys[keys.length - 1]]);
+      $("result").innerHTML = `<p class="mut">Scenario sequence: ${keys.join(" → ")}</p>` + $("result").innerHTML; }
+    refresh();
+  } catch (err) {
+    $("result").innerHTML = `<p style="color:#ff7b72"><b>Scenario failed:</b> ${esc(err?.message || err)}</p><p class="mut">Check that ethers.js loaded and the page is served over HTTPS.</p>`;
+    console.error("SpeedBreaker scenario error", err);
   }
-  await refresh();
 }
-
 async function runCustom() {
-  const cfg = await api("/api/config");
-  const approvers = [];
-  if ($("fApA").checked) approvers.push(cfg.wallets.find(w=>w.role==="approver").address);
-  if ($("fApB").checked) approvers.push(cfg.wallets.filter(w=>w.role==="approver")[1].address);
-  const res = await post("/api/pipeline/run", {
-    amount: Number($("fAmount").value), beneficiaryId: $("fBen").value,
-    purpose: $("fPurpose").value, approvers, tamper: $("fTamper").checked });
-  renderSteps(res);
-  await refresh();
+  try {
+    const approvers = [];
+    if ($("fApA").checked) approvers.push(W.A);
+    if ($("fApB").checked) approvers.push(W.B);
+    renderSteps(await runPipeline({ amount: Number($("fAmount").value), beneficiaryId: $("fBen").value,
+      purpose: $("fPurpose").value, approvers, tamper: $("fTamper").checked }));
+    refresh();
+  } catch (err) {
+    $("result").innerHTML = `<p style="color:#ff7b72"><b>Request failed:</b> ${esc(err?.message || err)}</p>`;
+    console.error("SpeedBreaker custom request error", err);
+  }
 }
-
 async function review(txId, decision) {
-  const res = await post(`/api/requests/${txId}/review`, {decision, note:"Reviewed in dashboard"});
-  renderSteps(res.steps ? res : {txId, status:res.status, reason:res.reason, steps:[]});
-  await refresh();
+  const rec = TXS[txId]; if (!rec || rec.status !== "Held") return;
+  if (decision === "decline") { rec.status = "Rejected"; rec.reason = "Supervisor declined";
+    log(txId, "5. Supervisor review", "REJECT", rec.reason);
+    renderSteps({ txId, status: "Rejected", reason: rec.reason, steps: [], record: rec }); }
+  else renderSteps(await runPipeline({ amount: rec.amount, beneficiaryId: rec.beneficiaryId,
+    purpose: rec.purpose, approvers: rec.approvers, nonce: rec.nonce, txId,
+    validUntilOffset: rec.validUntil - chain.now() }, true));
+  refresh();
 }
-async function admin(action) { await post(`/api/admin/${action}`); await refresh(); }
-async function addBen() { const id = $("newBen").value.trim(); if (id) { await post("/api/admin/beneficiaries", {beneficiaryId:id}); $("newBen").value=""; await refresh(); } }
-async function timeTravel(s) { await post("/api/demo/time-travel", {seconds:s}); await refresh(); }
-async function resetDemo() { await post("/api/demo/reset"); $("result").innerHTML="<span class='mut'>Reset. Run a scenario…</span>"; await refresh(); }
+function setPaused(p) { chain.setPaused(p, W.pauser.address); log(null, "Admin", p ? "PAUSED" : "UNPAUSED", ""); refresh(); }
+function addBen() { const id = $("newBen").value.trim(); if (id) { chain.addBen(benHash(id), id); $("newBen").value = ""; refresh(); } }
+function timeTravel(s) { chain.offset += s; refresh(); }
+function resetDemo() { chain.reset(); for (const k in TXS) delete TXS[k]; audit.length = 0;
+  $("result").innerHTML = "<span class='mut'>Reset. Run a scenario…</span>"; refresh(); }
 
+// Explicit globals ensure the HTML buttons work across GitHub Pages/Jekyll browsers.
+Object.assign(window, { runScenario, runCustom, review, setPaused, addBen, timeTravel, resetDemo });
+window.addEventListener("unhandledrejection", event => {
+  const message = event.reason?.message || String(event.reason || "Unknown error");
+  $("result").innerHTML = `<p style="color:#ff7b72"><b>Demo error:</b> ${esc(message)}</p>`;
+  console.error("SpeedBreaker unhandled error", event.reason);
+});
+$("loading").style.display = "none";
+$("app").style.display = "block";
 refresh();
 </script>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a68d8a3afe8d7e53',t:'MTc5NzA4NzAxMQ=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a68d8a3afe8d7e53',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script><script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
 </body>
 </html>
