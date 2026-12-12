@@ -1,0 +1,13 @@
+# Render.com free deploy config — push to GitHub, then "New Web Service"
+# and Render will read this file automatically. No credit card needed.
+services:
+  - type: web
+    name: speedbreaker-demo
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.0
+      - key: SPEEDBREAKER_HMAC_SECRET
+        value: demo-hmac-secret-change-me

@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SpeedBreaker — On-chain Payout Security Gateway (Prototype)</title>
+<style>
+  :root { --bg:#0f1419; --card:#1a222b; --line:#2b3644; --txt:#e6edf3; --mut:#8b98a5;
+          --pass:#2ea043; --hold:#d29922; --rej:#f85149; --acc:#58a6ff; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--txt); }
+  header { padding:16px 24px; border-bottom:1px solid var(--line); display:flex; flex-wrap:wrap; gap:12px; align-items:center; }
+  header h1 { font-size:20px; margin:0; }
+  header .sub { color:var(--mut); font-size:13px; width:100%; }
+  .badge { padding:4px 10px; border-radius:20px; font-size:12px; font-weight:600; }
+  .badge.ok { background:#12351c; color:#3fb950; border:1px solid var(--pass); }
+  .badge.paused { background:#3d1414; color:#ff7b72; border:1px solid var(--rej); }
+  main { padding:20px 24px; display:grid; grid-template-columns:1fr 1fr; gap:16px; max-width:1400px; margin:0 auto; }
+  @media (max-width:900px){ main{ grid-template-columns:1fr; } }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; }
+  .card h2 { font-size:15px; margin:0 0 12px; color:var(--acc); text-transform:uppercase; letter-spacing:.5px; }
+  .wide { grid-column:1 / -1; }
+  button { background:#21262d; color:var(--txt); border:1px solid var(--line); border-radius:6px;
+           padding:8px 12px; cursor:pointer; font-size:13px; }
+  button:hover { background:#2b3644; }
+  button.primary { background:#1f6feb; border-color:#1f6feb; }
+  button.danger { background:#6e1f1f; border-color:#6e1f1f; }
+  .scenarios { display:grid; grid-template-columns:repeat(auto-fill,minmax(210px,1fr)); gap:8px; }
+  .scenarios button { text-align:left; }
+  .scenarios small { display:block; color:var(--mut); font-size:11px; margin-top:3px; }
+  input, select { background:#0d1117; color:var(--txt); border:1px solid var(--line); border-radius:6px; padding:8px; width:100%; }
+  label { font-size:12px; color:var(--mut); display:block; margin:10px 0 4px; }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .step { display:flex; gap:10px; padding:8px 10px; border:1px solid var(--line); border-radius:6px; margin-bottom:6px; font-size:13px; }
+  .step .dot { width:10px; height:10px; border-radius:50%; margin-top:4px; flex:none; }
+  .dot.PASS { background:var(--pass); } .dot.HOLD { background:var(--hold); } .dot.REJECT { background:var(--rej); }
+  .step .why { color:var(--mut); font-size:12px; }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--mut); font-weight:600; }
+  .pill { padding:2px 8px; border-radius:12px; font-size:11px; font-weight:700; }
+  .pill.PASS,.pill.Completed,.pill.Authorized { background:#12351c; color:#3fb950; }
+  .pill.HOLD,.pill.Held { background:#3a2d10; color:#e3b341; }
+  .pill.REJECT,.pill.Rejected { background:#3d1414; color:#ff7b72; }
+  .mono { font-family:ui-monospace,Consolas,monospace; font-size:11px; word-break:break-all; }
+  .mut { color:var(--mut); font-size:12px; }
+  .queue-item { border:1px solid var(--hold); border-radius:8px; padding:10px; margin-bottom:8px; }
+  .flex { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🛡️ SpeedBreaker</h1>
+  <span id="pauseBadge" class="badge ok">● NOT PAUSED</span>
+  <span id="chainBadge" class="badge ok">chain 31337</span>
+  <div class="flex" style="margin-left:auto">
+    <button onclick="timeTravel(3600)">⏩ +1h</button>
+    <button onclick="timeTravel(90000)">⏩ +25h</button>
+    <button onclick="resetDemo()">↺ Reset demo</button>
+  </div>
+  <div class="sub">Pre-payment security checkpoint · HMAC integrity → replay check → risk (NetworkX) → supervisor → EIP-712 contract gate → simulated payout. Synthetic data only — no real funds.</div>
+</header>
+
+<main>
+  <section class="card wide">
+    <h2>▶ Run a demo scenario (from the handoff spec)</h2>
+    <div class="scenarios">
+      <button onclick="runScenario('happy_path')">1. Valid low-risk payment<small>INR 50,000 → BEN-DEMO-27 · Authorized + simulated payout</small></button>
+      <button onclick="runScenario('tamper_mismatch')">2. Tampered request<small>Approved 50,000/27 → submitted 5,00,000/88 · mismatch REJECT</small></button>
+      <button onclick="runScenario('replay')">3. Replay attack<small>Same nonce submitted twice · 2nd REJECT</small></button>
+      <button onclick="runScenario('two_approver')">4. Two-person approval<small>INR 2,50,000 · 1 approver HOLD → 2nd approver Authorized</small></button>
+      <button onclick="runScenario('cooldown')">5. New-beneficiary cooldown<small>BEN-DEMO-NEW blocked → eligible after 24h time-travel</small></button>
+      <button onclick="runScenario('caps')">6. Spending caps<small>Per-tx cap + daily budget denials</small></button>
+      <button onclick="runScenario('pause')">7. Emergency pause<small>Valid payout blocked while paused → works after unpause</small></button>
+      <button onclick="runScenario('expiry')">8. Expired signature<small>validUntil in the past · REJECT</small></button>
+      <button onclick="runScenario('risk_hold')">9. Risk / graph alert<small>BEN-DEMO-88 linked to fraud node → supervisor queue</small></button>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>✏️ Custom payout request</h2>
+    <label>Amount (INR)</label>
+    <input id="fAmount" type="number" value="50000">
+    <label>Beneficiary</label>
+    <select id="fBen">
+      <option>BEN-DEMO-27</option><option>BEN-DEMO-88</option>
+      <option>BEN-DEMO-NEW</option><option>BEN-DEMO-99</option>
+    </select>
+    <label>Purpose</label>
+    <input id="fPurpose" value="Vendor payment (demo)">
+    <label>Approvers (EIP-712 signers)</label>
+    <div class="flex">
+      <label style="margin:0"><input type="checkbox" id="fApA" checked> Approver A</label>
+      <label style="margin:0"><input type="checkbox" id="fApB"> Approver B</label>
+    </div>
+    <label style="margin-top:12px"><input type="checkbox" id="fTamper"> Simulate tampering (inflate amount ×10 after approval)</label>
+    <div class="flex" style="margin-top:14px">
+      <button class="primary" onclick="runCustom()">Run pipeline</button>
+      <span class="mut">Threshold for 2 approvers: INR 1,00,000</span>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>🧭 Pipeline result</h2>
+    <div id="result"><span class="mut">Run a scenario or a custom request…</span></div>
+  </section>
+
+  <section class="card">
+    <h2>👩‍💼 Supervisor review queue</h2>
+    <div id="queue"><span class="mut">No held items.</span></div>
+  </section>
+
+  <section class="card">
+    <h2>⛓️ Contract state (simulator mirrors SpeedBreakerGateway.sol)</h2>
+    <div id="chainState"><span class="mut">Loading…</span></div>
+    <div class="flex" style="margin-top:12px">
+      <button class="danger" onclick="admin('pause')">⏸ Pause (emergency)</button>
+      <button onclick="admin('unpause')">▶ Unpause</button>
+      <input id="newBen" placeholder="New beneficiary ID" style="width:170px">
+      <button onclick="addBen()">+ Allowlist</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>📋 Audit log (off-chain SQLite) + chain events</h2>
+    <div id="audit"><span class="mut">Loading…</span></div>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const inr = n => "INR " + Number(n).toLocaleString("en-IN");
+
+async function api(path, opts={}) {
+  const r = await fetch(path, {headers:{"Content-Type":"application/json"}, ...opts});
+  return r.json();
+}
+const post = (path, body) => api(path, {method:"POST", body: JSON.stringify(body||{})});
+
+function renderSteps(res) {
+  if (!res || !res.steps) { $("result").innerHTML = "<span class='mut'>No steps.</span>"; return; }
+  let html = `<p><b>${res.txId}</b> <span class="pill ${res.status}">${res.status}</span></p>`;
+  html += `<p class="mut">${res.reason}</p>`;
+  for (const s of res.steps) {
+    html += `<div class="step"><span class="dot ${s.outcome}"></span>
+      <div><b>${s.step}</b> — ${s.outcome}<div class="why">${s.reason||""}</div></div></div>`;
+  }
+  if (res.record && res.record.risk) {
+    const r = res.record.risk;
+    html += `<p class="mut">Risk score <b>${r.score}/100</b> (${r.decision}) · graph degree ${r.graph?.degree ?? "—"} · fraud-linked: ${r.graph?.connected_to_fraud ? "YES ("+r.graph.hops+" hop)" : "no"}<br>${(r.reasons||[]).join(" · ")}</p>`;
+  }
+  if (res.record && res.record.signatures) {
+    html += `<p class="mut">EIP-712 signatures:<br>` + res.record.signatures.map(s =>
+      `<span class="mono">${s.approver} ${s.address.slice(0,10)}… ${s.signature}</span>`).join("<br>") + `</p>`;
+  }
+  $("result").innerHTML = html;
+}
+
+async function refresh() {
+  const st = await api("/api/state");
+  $("pauseBadge").textContent = st.paused ? "⏸ PAUSED" : "● NOT PAUSED";
+  $("pauseBadge").className = "badge " + (st.paused ? "paused" : "ok");
+  let h = `<table><tr><th>Daily spend</th><td>${inr(st.dailySpent)} / ${inr(st.dailyCap)}</td></tr>
+    <tr><th>Per-tx cap</th><td>${inr(st.perTxCap)}</td></tr>
+    <tr><th>2-approver threshold</th><td>${inr(st.twoApproverThreshold)}</td></tr>
+    <tr><th>Consumed nonces</th><td class="mono">${st.consumedNonces.join(", ")||"—"}</td></tr></table>`;
+  h += `<h3 style="font-size:13px;margin:14px 0 6px">Allowlist</h3><table><tr><th>Beneficiary</th><th>Cooldown left</th></tr>`;
+  for (const b of st.allowlist) {
+    const cd = b.cooldownRemainingSeconds > 0 ? Math.ceil(b.cooldownRemainingSeconds/60)+" min" : "eligible";
+    h += `<tr><td>${b.label}</td><td>${cd}</td></tr>`;
+  }
+  h += `</table><h3 style="font-size:13px;margin:14px 0 6px">Chain events</h3><table><tr><th>Event</th><th>Tx</th><th>Detail</th></tr>`;
+  for (const e of st.events.slice(-12).reverse()) {
+    h += `<tr><td>${e.type}</td><td class="mono">${e.txId||"—"}</td><td class="mut">${e.details.reason||""}</td></tr>`;
+  }
+  h += `</table>`;
+  $("chainState").innerHTML = h;
+
+  const audit = await api("/api/audit");
+  let a = `<table><tr><th>#</th><th>Step</th><th>Outcome</th><th>Reason</th></tr>`;
+  for (const r of audit.slice(0,15)) {
+    a += `<tr><td>${r.id}</td><td>${r.step}</td><td><span class="pill ${r.outcome}">${r.outcome}</span></td><td class="mut">${r.reason||""}</td></tr>`;
+  }
+  $("audit").innerHTML = a + `</table>`;
+
+  const reqs = await api("/api/requests");
+  const held = reqs.filter(r => r.status === "Held");
+  $("queue").innerHTML = held.length ? held.map(r =>
+    `<div class="queue-item"><b>${r.txId}</b> · ${inr(r.amount)} → ${r.beneficiaryId}
+     <div class="mut">Risk ${r.risk?.score}/100 — ${(r.risk?.reasons||[]).join("; ")}</div>
+     <div class="flex" style="margin-top:8px">
+       <button class="primary" onclick="review('${r.txId}','approve')">Approve (supervisor)</button>
+       <button class="danger" onclick="review('${r.txId}','decline')">Decline</button>
+     </div></div>`).join("") : "<span class='mut'>No held items.</span>";
+}
+
+async function runScenario(name) {
+  const res = await post(`/api/demo/scenarios/${name}`);
+  // multi-part scenarios: show the last sub-result, note the sequence
+  const keys = Object.keys(res);
+  if (res.steps) renderSteps(res);
+  else {
+    const last = res[keys[keys.length-1]];
+    renderSteps(last);
+    $("result").innerHTML = `<p class="mut">Scenario sequence: ${keys.join(" → ")}</p>` + $("result").innerHTML;
+  }
+  await refresh();
+}
+
+async function runCustom() {
+  const cfg = await api("/api/config");
+  const approvers = [];
+  if ($("fApA").checked) approvers.push(cfg.wallets.find(w=>w.role==="approver").address);
+  if ($("fApB").checked) approvers.push(cfg.wallets.filter(w=>w.role==="approver")[1].address);
+  const res = await post("/api/pipeline/run", {
+    amount: Number($("fAmount").value), beneficiaryId: $("fBen").value,
+    purpose: $("fPurpose").value, approvers, tamper: $("fTamper").checked });
+  renderSteps(res);
+  await refresh();
+}
+
+async function review(txId, decision) {
+  const res = await post(`/api/requests/${txId}/review`, {decision, note:"Reviewed in dashboard"});
+  renderSteps(res.steps ? res : {txId, status:res.status, reason:res.reason, steps:[]});
+  await refresh();
+}
+async function admin(action) { await post(`/api/admin/${action}`); await refresh(); }
+async function addBen() { const id = $("newBen").value.trim(); if (id) { await post("/api/admin/beneficiaries", {beneficiaryId:id}); $("newBen").value=""; await refresh(); } }
+async function timeTravel(s) { await post("/api/demo/time-travel", {seconds:s}); await refresh(); }
+async function resetDemo() { await post("/api/demo/reset"); $("result").innerHTML="<span class='mut'>Reset. Run a scenario…</span>"; await refresh(); }
+
+refresh();
+</script>
+</body>
+</html>
